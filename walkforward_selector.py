@@ -137,15 +137,18 @@ def make_frame(symbol: str, months: int) -> tuple[pd.DataFrame, pd.Timestamp, pd
     return df, end, (end - pd.DateOffset(months=months))
 
 
-def dd_proxy(r: pd.Series) -> float:
-    """Cheap risk proxy on a sample: negative std * sqrt(252) (downside-ish)."""
-    x = r.dropna()
-    if len(x) < 20:
+def tail_risk_proxy(r: pd.Series, q: float = 0.10) -> float:
+    """Tail risk proxy: magnitude of CVaR_q (expected loss in worst q fraction).
+
+    Returns a positive number (bigger = worse).
+    """
+    x = r.dropna().to_numpy(dtype=float)
+    if len(x) < 30:
         return np.nan
-    neg = x[x < 0]
-    if len(neg) < 5:
-        return 0.0
-    return float(neg.std() * np.sqrt(252))
+    x = np.sort(x)
+    k = max(1, int(np.floor(len(x) * q)))
+    cvar = float(np.mean(x[:k]))  # will be negative if there are losses
+    return float(max(0.0, -cvar))
 
 
 def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float, defensive_hurdle: float) -> str:
@@ -164,6 +167,8 @@ def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float, defen
 
     # estimate scores
     scores = {}
+    mus = {}
+    tail = {}
     for style, col in {
         "TREND": "r_trend",
         "MEANREV": "r_meanrev",
@@ -171,16 +176,26 @@ def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float, defen
     }.items():
         r = nn[col]
         mu = float(r.mean())
-        risk = dd_proxy(r)
+        risk = tail_risk_proxy(r, q=0.10)
         if np.isnan(risk):
             risk = float(r.std())
-        scores[style] = mu - lam * abs(risk)
+        mus[style] = mu
+        tail[style] = risk
+        scores[style] = mu - lam * risk
 
     # Defensive hurdle: only choose DEFENSIVE if it beats the best risky style by at least `defensive_hurdle`
     best_risky = max(scores["TREND"], scores["MEANREV"])
     if scores["DEFENSIVE"] < best_risky + defensive_hurdle:
-        # remove defensive from consideration
         scores.pop("DEFENSIVE", None)
+
+    # Participation bias: if at least one risky style has positive mean in the neighbor set,
+    # avoid DEFENSIVE unless tail risk is meaningfully worse.
+    if "DEFENSIVE" in scores:
+        best_mu_risky = max(mus["TREND"], mus["MEANREV"])
+        best_tail_risky = min(tail["TREND"], tail["MEANREV"])  # smaller tail risk is better
+        # if risky has positive expectancy and tail isn't screaming, drop defensive
+        if best_mu_risky > 0 and best_tail_risky < 0.02:
+            scores.pop("DEFENSIVE", None)
 
     return max(scores.items(), key=lambda kv: kv[1])[0]
 
