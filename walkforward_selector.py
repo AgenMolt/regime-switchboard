@@ -148,7 +148,7 @@ def dd_proxy(r: pd.Series) -> float:
     return float(neg.std() * np.sqrt(252))
 
 
-def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float) -> str:
+def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float, defensive_hurdle: float) -> str:
     feats = train[["f_trend", "f_er", "f_volshock", "f_rv20"]].to_numpy(dtype=float)
     # rows with nan are unusable
     ok = np.isfinite(feats).all(axis=1) & np.isfinite(x).all()
@@ -176,6 +176,12 @@ def pick_style_knn(train: pd.DataFrame, x: np.ndarray, k: int, lam: float) -> st
             risk = float(r.std())
         scores[style] = mu - lam * abs(risk)
 
+    # Defensive hurdle: only choose DEFENSIVE if it beats the best risky style by at least `defensive_hurdle`
+    best_risky = max(scores["TREND"], scores["MEANREV"])
+    if scores["DEFENSIVE"] < best_risky + defensive_hurdle:
+        # remove defensive from consideration
+        scores.pop("DEFENSIVE", None)
+
     return max(scores.items(), key=lambda kv: kv[1])[0]
 
 
@@ -186,6 +192,7 @@ def main() -> int:
     ap.add_argument("--train_days", type=int, default=252)
     ap.add_argument("--k", type=int, default=40)
     ap.add_argument("--target_dd", type=float, default=0.15)
+    ap.add_argument("--defensive_hurdle", type=float, default=0.0002, help="Min score edge required to allow DEFENSIVE (daily return units)")
     ap.add_argument("--cost_bps", type=float, default=2.0)
     args = ap.parse_args()
 
@@ -207,7 +214,7 @@ def main() -> int:
         train = df.iloc[i - args.train_days : i]
         x = row[["f_trend", "f_er", "f_volshock", "f_rv20"]].to_numpy(dtype=float)
 
-        style = pick_style_knn(train, x, args.k, lam)
+        style = pick_style_knn(train, x, args.k, lam, args.defensive_hurdle)
 
         # risk throttle: if current rv20 zscore high => reduced
         risk = "NORMAL"
@@ -240,7 +247,7 @@ def main() -> int:
     out = df.dropna(subset=["style"]).copy()
     out = out[out.index >= cut]
 
-    print(f"Walk-forward KNN selector  symbol={args.symbol}  window={cut.date()}→{end.date()}  train_days={args.train_days}  k={args.k}  target_dd={args.target_dd:.0%}  lam={lam:.2f}  cost_bps={args.cost_bps}")
+    print(f"Walk-forward KNN selector  symbol={args.symbol}  window={cut.date()}→{end.date()}  train_days={args.train_days}  k={args.k}  target_dd={args.target_dd:.0%}  lam={lam:.2f}  defensive_hurdle={args.defensive_hurdle:.4%}  cost_bps={args.cost_bps}")
 
     for name, col in [
         ("selector", "r_selector"),
