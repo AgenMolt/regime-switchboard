@@ -290,6 +290,23 @@ def compute_switchboard(
 
     asof = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M %Z")
 
+    # convenience: compute z-scores for "why" text using the last row we used for selection
+    def _last_finite(s: pd.Series):
+        s2 = s.dropna()
+        return float(s2.iloc[-1]) if len(s2) else None
+
+    why = {
+        "trend_vs_sma200_pct": float((tsla.iloc[-1] / sma200.iloc[-1] - 1) * 100) if not np.isnan(sma200.iloc[-1]) else None,
+        "er20": float(er20.iloc[-1]) if not np.isnan(er20.iloc[-1]) else None,
+        "vol_shock": float(vol_shock.iloc[-1]) if not np.isnan(vol_shock.iloc[-1]) else None,
+        "rv20": float(rv20.iloc[-1]) if not np.isnan(rv20.iloc[-1]) else None,
+        "rv20_z": _last_finite(z["rv20"]),
+        "er_z": _last_finite(z["er"]),
+        "trend_z": _last_finite(z["trend"]),
+        "volshock_z": _last_finite(z["volshock"]),
+        "vix": vix_level,
+    }
+
     features = {
         "daily": {
             "close": float(tsla.iloc[-1]),
@@ -300,6 +317,7 @@ def compute_switchboard(
             "rv60": float(rv60.iloc[-1]) if not np.isnan(rv60.iloc[-1]) else None,
             "vol_shock": float(vol_shock.iloc[-1]) if not np.isnan(vol_shock.iloc[-1]) else None,
             "vix": vix_level,
+            "why": why,
         },
         "weekly": {
             "close": float(w.iloc[-1]),
@@ -356,6 +374,21 @@ def render_markdown(r: RegimeResult) -> str:
         lines.append(f"- Vol shock (RV20/RV60): {d['vol_shock']:.2f}")
     if d.get("vix") is not None:
         lines.append(f"- VIX: {d['vix']:.1f}")
+
+    # WHY (compact)
+    why = (r.features.get("daily", {}) or {}).get("why", {}) or {}
+    lines.append("")
+    lines.append("## Why (drivers)")
+    if why.get("er20") is not None:
+        lines.append(f"- ER20: {why['er20']:.2f} (low=chop, high=trend)")
+    if why.get("trend_vs_sma200_pct") is not None:
+        lines.append(f"- Trend vs SMA200: {why['trend_vs_sma200_pct']:+.2f}%")
+    if why.get("rv20_z") is not None:
+        lines.append(f"- RV20 z-score: {why['rv20_z']:+.2f} (risk throttle)")
+    if why.get("vol_shock") is not None:
+        lines.append(f"- Vol shock (RV20/RV60): {why['vol_shock']:.2f}")
+    if why.get("vix") is not None:
+        lines.append(f"- VIX: {why['vix']:.1f}")
 
     lines.append("")
     lines.append("## Notes")
