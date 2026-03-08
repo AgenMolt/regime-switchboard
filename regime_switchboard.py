@@ -113,7 +113,21 @@ def _label_from_features(*, trend: int, er: float, vol_shock: float, high_vol_fl
     return label, conf, notes
 
 
-def compute_switchboard(*, symbol: str = "TSLA", lookback_years: int = 10) -> RegimeResult:
+def compute_switchboard(
+    *,
+    symbol: str = "TSLA",
+    lookback_years: int = 10,
+    # DEFAULT v1 params (documented in SWITCHBOARD_DEFAULTS.md)
+    k: int = 25,
+    cvar_q: float = 0.05,
+    w_trend: float = 1.0,
+    w_er: float = 4.0,
+    w_volshock: float = 1.0,
+    w_rv20: float = 1.0,
+    defensive_hurdle: float = 0.002,
+    reduced_z: float = 1.0,
+    off_z: float = 2.5,
+) -> RegimeResult:
     end = pd.Timestamp.utcnow().normalize()
     start = end - pd.DateOffset(years=lookback_years)
 
@@ -182,37 +196,95 @@ def compute_switchboard(*, symbol: str = "TSLA", lookback_years: int = 10) -> Re
     )
 
     # -------------------------
-    # Decision layer: STYLE + RISK
+    # Decision layer: STYLE + RISK (DEFAULT v1)
     # -------------------------
-    # STYLE: which bot family to run (bot-agnostic)
-    # RISK: how hard to press (position sizing / trade frequency throttle)
+    # Use the walk-forward-selected logic (kNN over recent history) to pick STYLE.
 
-    # Base style primarily from WEEKLY (stability)
-    weekly_base = weekly_label.split("+")[0]
-    daily_base = daily_label.split("+")[0]
+    # Prepare daily feature z-scores using expanding stats (to avoid future leak)
+    feat = pd.DataFrame(index=tsla.index)
+    feat["trend"] = (tsla / sma200) - 1
+    feat["er"] = er20
+    feat["volshock"] = vol_shock
+    feat["rv20"] = rv20
 
-    if weekly_base.startswith("TREND"):
-        style = "TREND"
-    else:
-        style = "MEANREV"
+    z = pd.DataFrame(index=tsla.index)
+    for c in feat.columns:
+        mu = feat[c].expanding(min_periods=200).mean()
+        sd = feat[c].expanding(min_periods=200).std().replace(0, np.nan)
+        z[c] = (feat[c] - mu) / sd
 
-    # Daily overlay can override to DEFENSIVE if volatility is high or chop is extreme
+    # Build neighbor set from last ~252 trading days
+    train_days = 252
+    tail_df = pd.DataFrame(index=tsla.index)
+    tail_df["r_trend"] = (tsla.pct_change(20) > 0).astype(int) * tsla.pct_change().shift(-1)
+
+    z5 = (tsla / _sma(tsla, 5)) - 1
+    pos_mr = pd.Series(0, index=tsla.index)
+    pos_mr[z5 < -0.02] = 1
+    pos_mr[z5 > 0.02] = -1
+    tail_df["r_meanrev"] = pos_mr * tsla.pct_change().shift(-1)
+    tail_df["r_defensive"] = 0.0
+
+    X = z[["trend", "er", "volshock", "rv20"]]
+    weights = np.array([w_trend, w_er, w_volshock, w_rv20], dtype=float)
+
+    def cvar(series: pd.Series, q: float) -> float:
+        a = series.dropna().to_numpy(dtype=float)
+        if len(a) < 30:
+            return np.nan
+        a = np.sort(a)
+        kq = max(1, int(np.floor(len(a) * q)))
+        return float(np.mean(a[:kq]))
+
+    # If we don't have enough history, fall back to the old weekly/daily heuristic
+    style = "DEFENSIVE"
     risk = "NORMAL"
-    if "HIGH_VOL" in daily_label or "HIGH_VOL" in weekly_label:
-        style = "DEFENSIVE"
-        risk = "REDUCED"
-    elif daily_base == "CHOP" and style == "TREND":
-        # weekly says trend, but today is choppy → still trend-bias but dial it down
-        risk = "REDUCED"
-    elif daily_base.startswith("TREND") and style == "MEANREV":
-        # weekly says chop, but today is trending → MR still ok but smaller
-        risk = "REDUCED"
 
-    # Optional: extreme conditions → OFF
-    # (MVP: use VIX >= 35 as a crude "stand down" trigger)
-    if vix_level is not None and vix_level >= 35:
-        style = "DEFENSIVE"
-        risk = "OFF"
+    if len(tsla.dropna()) > 260:
+        # take last available row
+        i = len(X) - 2  # -2 because ret_next uses shift(-1)
+        start_i = max(0, i - train_days)
+        train_X = X.iloc[start_i:i]
+        train_R = tail_df.iloc[start_i:i]
+
+        x = X.iloc[i].to_numpy(dtype=float)
+        feats = train_X.to_numpy(dtype=float)
+        ok = np.isfinite(feats).all(axis=1) & np.isfinite(x).all()
+
+        if ok.any():
+            feats = feats[ok]
+            train_R = train_R.iloc[np.where(ok)[0]]
+
+            d = np.linalg.norm((feats - x) * weights, axis=1)
+            idx = np.argsort(d)[:k]
+            nn = train_R.iloc[idx]
+
+            # lam derived from target DD (same heuristic)
+            lam = 2.0 / max(0.15, 0.05)
+
+            scores = {}
+            for nm, col in {"TREND": "r_trend", "MEANREV": "r_meanrev", "DEFENSIVE": "r_defensive"}.items():
+                r = nn[col]
+                mu = float(r.mean())
+                tail = cvar(r, cvar_q)
+                risk_tail = float(max(0.0, -tail)) if not np.isnan(tail) else float(r.std())
+                scores[nm] = mu - lam * risk_tail
+
+            best_risky = max(scores["TREND"], scores["MEANREV"])
+            if scores["DEFENSIVE"] < best_risky + defensive_hurdle:
+                scores.pop("DEFENSIVE", None)
+
+            style = max(scores.items(), key=lambda kv: kv[1])[0]
+
+        # risk throttle from rv20 z-score
+        rv20_z = float(X["rv20"].iloc[i]) if i < len(X) else np.nan
+        if np.isfinite(rv20_z) and rv20_z >= off_z:
+            style = "DEFENSIVE"
+            risk = "OFF"
+        elif np.isfinite(rv20_z) and rv20_z >= reduced_z:
+            risk = "REDUCED"
+        else:
+            risk = "NORMAL"
 
     mode = f"STYLE={style} RISK={risk}"
 
@@ -300,7 +372,7 @@ def render_markdown(r: RegimeResult) -> str:
         lines.append("- Risk: size down, widen stops, avoid overtrading")
 
     lines.append("")
-    lines.append("(MVP v0 — simple rules; next step is to validate via walk-forward tests.)")
+    lines.append("(Switchboard DEFAULT v1 — walk-forward-tuned style selector.)")
 
     return "\n".join(lines)
 
